@@ -108,6 +108,15 @@ class Settings(BaseSettings):
     R2_BUCKET: Optional[str] = None
     R2_PUBLIC_URL: Optional[str] = None
 
+    # Subscriptions via Bachs (https://bachs.io). sk_sandbox_ keys use the
+    # sandbox, sk_live_ keys production. The product IDs are the Standard and
+    # Plus plans created in Bachs; the webhook secret is the signing secret of
+    # the endpoint pointing at /api/v1/billing/webhook.
+    BACHS_API_KEY: Optional[str] = None
+    BACHS_WEBHOOK_SECRET: Optional[str] = None
+    BACHS_STANDARD_PRODUCT_ID: Optional[str] = None
+    BACHS_PLUS_PRODUCT_ID: Optional[str] = None
+
     # AWS Storage
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None

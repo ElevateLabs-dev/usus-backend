@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import settings
 from src.core.database import AsyncSessionLocal, get_db
 from src.core.dependencies import AuthContext, UserRole, get_auth_context
+from src.domains.billing import service as billing
 from src.domains.evaluations.crud import (
     evaluation_result as eval_result_repo,
 )
@@ -326,11 +327,17 @@ async def end_simulation(
         "browser, start the call with the Vapi Web SDK: "
         "`vapi.start(assistant_id)`. When the call is over, send its id to "
         "`POST /simulations/{session_id}/voice/end`.\n\n"
-        "Calling it again for the same session returns the same assistant."
+        "Calling it again for the same session returns the same assistant.\n\n"
+        "On a plan, voice minutes are shared by the organization each month "
+        "(`GET /billing/subscription`). When they run out, new calls are "
+        "refused (403) and a call stops when the minutes left are used."
     ),
     responses={
         **_AUTH_ERRORS,
         400: {"description": "The session is no longer active"},
+        403: {
+            "description": "The organization's voice minutes for the month are used up"
+        },
         404: {"description": "Session not found"},
         502: {"description": "Vapi could not create the call"},
         503: {"description": "Voice role-play is not configured"},
@@ -353,9 +360,21 @@ async def start_voice_call(
     )
     if scenario is None:
         raise HTTPException(status_code=404, detail="Scenario not found")
+    allowance = await billing.voice_allowance(db, session.tenant_id)
+    if allowance is not None and allowance.remaining_seconds < 60:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization has used all its voice minutes for this "
+            "month. Text role-play is still available.",
+        )
     try:
         assistant_id = await start_voice(
-            db, session, scenario, _public_api_url(request), _vapi
+            db,
+            session,
+            scenario,
+            _public_api_url(request),
+            _vapi,
+            max_seconds=allowance.remaining_seconds if allowance else None,
         )
     except VoiceError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
