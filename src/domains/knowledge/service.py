@@ -9,6 +9,7 @@ to suggest scenarios and, when the organization turns it on, by the evaluator.
 import asyncio
 import logging
 import math
+import re
 import uuid
 
 import openai
@@ -111,27 +112,80 @@ async def search(
     db: AsyncSession, tenant_id: uuid.UUID, query: str, limit: int = 5
 ) -> list[str]:
     """The passages of the organization's documents closest to `query`."""
-    if not query.strip() or not await ready_count(db, tenant_id):
-        return []
-    [vector] = await embedder.embed([query[:8000]])
+    [passages] = await search_many(db, tenant_id, [query], limit)
+    return passages
+
+
+async def search_many(
+    db: AsyncSession, tenant_id: uuid.UUID, queries: list[str], limit: int = 5
+) -> list[list[str]]:
+    """The closest passages for each query, embedding the queries together."""
+    wanted = [query for query in queries if query.strip()]
+    if not wanted or not await ready_count(db, tenant_id):
+        return [[] for _ in queries]
+    vectors = iter(await embedder.embed([query[:8000] for query in wanted]))
     base = select(DocumentChunk.content, DocumentChunk.embedding).where(
         DocumentChunk.tenant_id == tenant_id
     )
-    if db.get_bind().dialect.name == "postgresql":
-        rows = await db.execute(
-            base.order_by(DocumentChunk.embedding.cosine_distance(vector)).limit(limit)
-        )
-        return [content for content, _ in rows.all()]
-    # SQLite (tests): rank in Python
-    rows = (await db.execute(base)).all()
-    rows.sort(key=lambda row: _cosine_distance(row[1], vector))
-    return [content for content, _ in rows[:limit]]
+    postgres = db.get_bind().dialect.name == "postgresql"
+    every = None if postgres else (await db.execute(base)).all()
+    results = []
+    for query in queries:
+        if not query.strip():
+            results.append([])
+            continue
+        vector = next(vectors)
+        if postgres:
+            rows = await db.execute(
+                base.order_by(DocumentChunk.embedding.cosine_distance(vector)).limit(
+                    limit
+                )
+            )
+            results.append([content for content, _ in rows.all()])
+        else:
+            # SQLite (tests): rank in Python
+            ranked = sorted(every, key=lambda row: _cosine_distance(row[1], vector))
+            results.append([content for content, _ in ranked[:limit]])
+    return results
+
+
+# A contents page or index line: "Refunds ........ 12" or "4.2 Refunds 12"
+_CONTENTS_LINE = re.compile(r"(\.{3,}|…)\s*\d+\s*$|^\s*[\d.]+\s+.{1,60}\s+\d{1,4}\s*$")
+
+
+def is_filler(passage: str) -> bool:
+    """Passages with little to learn from: contents pages, page headers,
+    scraps of text, mostly numbers or symbols."""
+    text = passage.strip()
+    if len(text) < 80:
+        return True
+    letters = sum(c.isalpha() for c in text)
+    if letters < len(text) * 0.5:
+        return True
+    # Mostly a contents page; real text next to one is kept
+    lines = [line for line in text.splitlines() if line.strip()]
+    contents = [line for line in lines if _CONTENTS_LINE.search(line)]
+    return len(contents) >= 3 and sum(map(len, contents)) >= len(text) / 2
+
+
+def _spread(items: list, count: int) -> list:
+    """`count` items taken evenly from the start to the end of `items`."""
+    if count >= len(items):
+        return list(items)
+    if count == 1:
+        return [items[len(items) // 2]]
+    step = (len(items) - 1) / (count - 1)
+    return [items[round(i * step)] for i in range(count)]
 
 
 async def sample_passages(
     db: AsyncSession, tenant_id: uuid.UUID, limit: int
 ) -> list[str]:
-    """Up to `limit` passages, taken from every ready document in turn."""
+    """
+    Up to `limit` passages covering every ready document from beginning to
+    end, shared between the documents. Contents pages and other filler are
+    left out when a document has anything better.
+    """
     rows = await db.execute(
         select(DocumentChunk.document_id, DocumentChunk.content)
         .where(DocumentChunk.tenant_id == tenant_id)
@@ -140,11 +194,22 @@ async def sample_passages(
     by_document: dict[uuid.UUID, list[str]] = {}
     for document_id, content in rows.all():
         by_document.setdefault(document_id, []).append(content)
-    queues = list(by_document.values())
-    picked: list[str] = []
-    while queues and len(picked) < limit:
-        for queue in queues:
-            if queue and len(picked) < limit:
-                picked.append(queue.pop(0))
-        queues = [q for q in queues if q]
-    return picked
+    documents = []
+    for passages in by_document.values():
+        useful = [p for p in passages if not is_filler(p)]
+        documents.append(useful or passages)
+
+    # Share the limit out one at a time, so a short document leaves its
+    # unused share to the others
+    shares = [0] * len(documents)
+    while sum(shares) < limit and any(
+        share < len(doc) for share, doc in zip(shares, documents)
+    ):
+        for i, doc in enumerate(documents):
+            if shares[i] < len(doc) and sum(shares) < limit:
+                shares[i] += 1
+    return [
+        passage
+        for doc, share in zip(documents, shares)
+        for passage in _spread(doc, share)
+    ]

@@ -3,6 +3,12 @@ AI-suggested scenarios, written from the organization's knowledge base and
 metrics. Suggestions are drafts: nothing is saved until the company creates
 one with POST /scenarios/.
 
+Where the passages come from:
+- with a focus, the passages closest to it;
+- otherwise the AI first reads passages from across every document and names
+  the topics worth training on, then the passages closest to each topic are
+  used, so each scenario is written from the part of the documents it is about.
+
 Suggestions too similar to an existing scenario, or to each other, are
 dropped (cosine similarity of their embeddings >= the threshold).
 """
@@ -35,6 +41,9 @@ logger = logging.getLogger("usus.suggestions")
 router = APIRouter(prefix="/api/v1/scenarios", tags=["Scenarios"])
 
 _PASSAGES = 12
+_OVERVIEW_PASSAGES = 20  # read to pick the topics
+_PER_TOPIC = 3
+_MAX_PASSAGES = 18
 _EXTRA = 2  # ask for a few more, since some may be dropped as duplicates
 
 _Editor = Annotated[
@@ -99,6 +108,13 @@ products and procedures. Each scenario must test something the documents
 cover, so the trainee can be judged against them. Make the scenarios clearly
 different from each other and from the company's existing scenarios.
 
+Use only facts stated in the document excerpts. Never invent policies,
+timeframes, amounts, fees, product names or steps. Every item in
+important_information and success_criteria must come from the excerpts,
+quoted or closely paraphrased. If the excerpts do not say something, leave it
+out rather than guess. The customer's name, personality and story may be
+made up, but what the company offers or allows must match the excerpts.
+
 Return ONLY a JSON object: {"scenarios": [ ... ]}. Each scenario:
 {
   "name": "Short title, 3-80 characters",
@@ -137,8 +153,11 @@ def _user_prompt(
     passages: list[str],
     metric_lines: list[str],
     existing: list[str],
+    topics: list[str] | None = None,
 ) -> str:
     wanted = [f"Write {asked} scenarios."]
+    if topics:
+        wanted.append("One scenario per topic: " + "; ".join(topics[:asked]) + ".")
     if body.category:
         wanted.append(
             f"Category: {body.category.value} ({CATEGORY_INFO[body.category][0]})."
@@ -159,6 +178,81 @@ def _user_prompt(
             + "\n\n".join(f"--- excerpt ---\n{p}" for p in passages),
         ]
     )
+
+
+_TOPICS_SYSTEM = """
+You read excerpts from a company's documents and pick topics for customer
+service training. A good topic is a situation a customer could contact the
+company about that the excerpts answer with a specific policy, rule or
+procedure (for example "refund after the 30-day window"). Skip anything the
+excerpts only mention in passing, and contents pages, legal boilerplate or
+company history.
+
+Return ONLY a JSON object: {"topics": ["...", ...]}, each topic a short
+phrase in the company's own words.
+""".strip()
+
+
+async def _topics(
+    passages: list[str], asked: int, existing: list[str], body: SuggestRequest
+) -> list[str]:
+    """Topics from across the documents to write scenarios about; empty if
+    the AI could not pick any."""
+    wanted = f"Pick {asked} different topics."
+    if body.category:
+        wanted += f" They should suit {CATEGORY_INFO[body.category][0]}."
+    try:
+        raw = await _llm().generate_response(
+            system_prompt=_TOPICS_SYSTEM,
+            messages=[
+                {
+                    "role": "user",
+                    "content": "\n\n".join(
+                        [
+                            wanted,
+                            "ALREADY COVERED (pick other topics)\n"
+                            + ("\n".join(f"- {name}" for name in existing) or "(none)"),
+                            "COMPANY DOCUMENTS (excerpts)\n"
+                            + "\n\n".join(f"--- excerpt ---\n{p}" for p in passages),
+                        ]
+                    ),
+                }
+            ],
+            temperature=0.3,
+            max_tokens=500,
+            json_mode=True,
+        )
+        topics = _extract_json(raw).get("topics") or []
+    except Exception:
+        logger.warning("Could not pick scenario topics", exc_info=True)
+        return []
+    if not isinstance(topics, list):
+        return []
+    return [t.strip()[:200] for t in topics if isinstance(t, str) and t.strip()][:asked]
+
+
+async def _passages(
+    db: AsyncSession,
+    tenant_id: UUID,
+    body: SuggestRequest,
+    asked: int,
+    existing: list[str],
+) -> tuple[list[str], list[str]]:
+    """The document passages to write from, and the topics if any."""
+    if body.focus:
+        return await knowledge.search(db, tenant_id, body.focus, limit=_PASSAGES), []
+    overview = await knowledge.sample_passages(db, tenant_id, _OVERVIEW_PASSAGES)
+    topics = await _topics(overview, asked, existing, body)
+    if not topics:
+        return overview[:_PASSAGES], []
+    found = await knowledge.search_many(db, tenant_id, topics, limit=_PER_TOPIC)
+    # Take the best passage of every topic first, then the next best
+    passages: list[str] = []
+    for rank in range(_PER_TOPIC):
+        for topic_passages in found:
+            if rank < len(topic_passages) and topic_passages[rank] not in passages:
+                passages.append(topic_passages[rank])
+    return passages[:_MAX_PASSAGES] or overview[:_PASSAGES], topics
 
 
 def _similarity(a: list[float], b: list[float]) -> float:
@@ -266,12 +360,10 @@ async def suggest_scenarios(
         )
     ).all()
 
-    if body.focus:
-        passages = await knowledge.search(db, tenant_id, body.focus, limit=_PASSAGES)
-    else:
-        passages = await knowledge.sample_passages(db, tenant_id, _PASSAGES)
-
     asked = body.count + _EXTRA
+    passages, topics = await _passages(
+        db, tenant_id, body, asked, [name for name, _, _ in existing]
+    )
     try:
         raw = await _llm().generate_response(
             system_prompt=_system_prompt(),
@@ -285,10 +377,11 @@ async def suggest_scenarios(
                         passages,
                         [f"{m.key}: {m.name} - {m.description}" for m in specs],
                         [name for name, _, _ in existing],
+                        topics,
                     ),
                 }
             ],
-            temperature=0.8,
+            temperature=0.4,
             max_tokens=6000,
             json_mode=True,
         )
