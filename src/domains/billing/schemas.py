@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 PlanKey = Literal["standard", "plus"]
 
@@ -24,8 +24,10 @@ class SubscriptionRead(BaseModel):
         "being retried), unpaid or canceled"
     )
     active: bool = Field(description="The subscription gives access right now")
-    seats: int = Field(description="Trainees paid for")
-    trainees: int = Field(description="Trainees in the organization now")
+    seats: int = Field(
+        description="Trainees paid for. Follows the active trainees automatically"
+    )
+    trainees: int = Field(description="Active trainees in the organization now")
     amount: str | None = Field(description="Charged each month, all seats")
     currency: str | None
     current_period_end: datetime | None = Field(
@@ -42,13 +44,6 @@ class SubscriptionRead(BaseModel):
 
 class CheckoutRequest(BaseModel):
     plan: PlanKey
-    seats: int | None = Field(
-        default=None,
-        ge=1,
-        le=10000,
-        description="Trainees to pay for. Default: the organization's trainees "
-        "(at least 1)",
-    )
 
 
 class CheckoutResponse(BaseModel):
@@ -58,16 +53,7 @@ class CheckoutResponse(BaseModel):
 
 
 class SubscriptionUpdate(BaseModel):
-    plan: PlanKey | None = Field(default=None, description="Switch plan")
-    seats: int | None = Field(
-        default=None, ge=1, le=10000, description="New total number of seats"
-    )
-
-    @model_validator(mode="after")
-    def one_change(self):
-        if (self.plan is None) == (self.seats is None):
-            raise ValueError("Send either plan or seats")
-        return self
+    plan: PlanKey = Field(description="The plan to switch to")
 
 
 class CancelRequest(BaseModel):

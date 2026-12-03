@@ -10,7 +10,7 @@ saved. Access follows the saved status, never the redirect back.
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -21,7 +21,7 @@ from src.core.config import settings
 from src.core.database import get_db
 from src.core.dependencies import AuthContext, UserRole, require_roles
 from src.domains.billing import service, signature
-from src.domains.billing.client import BachsClient, BachsError
+from src.domains.billing.client import BachsError
 from src.domains.billing.models import LIVE_STATUSES, BillingEvent, Subscription
 from src.domains.billing.plans import PLANS
 from src.domains.billing.schemas import (
@@ -39,9 +39,6 @@ from src.domains.users.models import User
 logger = logging.getLogger("usus.billing")
 
 router = APIRouter(prefix="/api/v1/billing", tags=["Billing"])
-
-# Swapped out in tests
-_bachs = BachsClient()
 
 _Staff = Annotated[
     AuthContext, Depends(require_roles(UserRole.COMPANY_ADMIN, UserRole.MANAGER))
@@ -154,12 +151,14 @@ async def get_subscription(ctx: _Staff, db: _Db):
     status_code=status.HTTP_201_CREATED,
     summary="Subscribe",
     description=(
-        "**Company admin only.** Starts a checkout for `plan` and returns "
+        "**Company admin only.** Starts a checkout for `plan`, with one seat "
+        "per active trainee (at least 1), and returns "
         "`checkout_url`: send the admin there to pay. Afterwards Bachs returns "
         "them to `FRONTEND_URL/settings/billing?checkout=success` (or "
         "`=cancelled`). The subscription shows up in `GET /billing/subscription` "
         "a few seconds later, when Bachs confirms the payment; poll it on that "
-        "page. Use `PATCH /billing/subscription` to change an existing one."
+        "page. Seats then follow the trainees automatically. Use "
+        "`PATCH /billing/subscription` to change the plan."
     ),
     responses={**_ERRORS, 409: {"description": "Already subscribed"}},
 )
@@ -174,21 +173,21 @@ async def start_checkout(body: CheckoutRequest, ctx: _Admin, db: _Db):
     ):
         raise HTTPException(
             status_code=409,
-            detail="You already have a subscription. Change its plan or seats instead.",
+            detail="You already have a subscription. Change its plan instead.",
         )
-    seats = body.seats or max(1, await service.trainee_count(db, tenant_id))
+    seats = await service.wanted_seats(db, tenant_id)
     try:
         if not subscription.customer_id:
             tenant = await db.get(Tenant, tenant_id)
             admin = await db.get(User, ctx.user_id)
-            customer = await _bachs.create_customer(
+            customer = await service.bachs.create_customer(
                 email=admin.email,
                 name=tenant.name,
                 metadata={"tenant_id": str(tenant_id)},
             )
             subscription.customer_id = customer.get("customer_id") or customer.get("id")
             await db.commit()
-        checkout = await _bachs.create_checkout(
+        checkout = await service.bachs.create_checkout(
             product_id=plan.product_id,
             seats=seats,
             customer_id=subscription.customer_id,
@@ -208,31 +207,26 @@ async def start_checkout(body: CheckoutRequest, ctx: _Admin, db: _Db):
 @router.patch(
     "/subscription",
     response_model=SubscriptionRead,
-    summary="Change plan or seats",
+    summary="Change plan",
     description=(
-        "**Company admin only.** Send either `plan` or `seats` (the new total). "
-        "The difference for the rest of the month is charged now; fewer seats "
-        "or a cheaper plan leaves a credit for the next invoices."
+        "**Company admin only.** Switch to another plan. The difference for the "
+        "rest of the month is charged now; a cheaper plan leaves a credit for "
+        "the next invoices. Seats are not set here: they follow the active "
+        "trainees automatically."
     ),
     responses={**_ERRORS, 404: {"description": "No active subscription"}},
 )
 async def update_subscription(body: SubscriptionUpdate, ctx: _Admin, db: _Db):
     subscription = await _live(db, _tenant_id(ctx))
-    if body.plan:
-        product_id = PLANS[body.plan].product_id
-        if not product_id:
-            raise HTTPException(
-                status_code=503, detail="This plan is not available yet"
-            )
-        if body.plan == subscription.plan:
-            return await _read(db, subscription)
-        changes: dict[str, Any] = {"product_id": product_id}
-    else:
-        changes = {"seats": body.seats}
-    changes["proration_behavior"] = "invoice_now"
+    product_id = PLANS[body.plan].product_id
+    if not product_id:
+        raise HTTPException(status_code=503, detail="This plan is not available yet")
+    if body.plan == subscription.plan:
+        return await _read(db, subscription)
     try:
-        updated = await _bachs.update_subscription(
-            subscription.subscription_id, changes
+        updated = await service.bachs.update_subscription(
+            subscription.subscription_id,
+            {"product_id": product_id, "proration_behavior": "invoice_now"},
         )
     except BachsError as exc:
         raise _http_error(exc)
@@ -256,7 +250,7 @@ async def update_subscription(body: SubscriptionUpdate, ctx: _Admin, db: _Db):
 async def cancel_subscription(body: CancelRequest, ctx: _Admin, db: _Db):
     subscription = await _live(db, _tenant_id(ctx))
     try:
-        updated = await _bachs.cancel_subscription(
+        updated = await service.bachs.cancel_subscription(
             subscription.subscription_id, body.at_period_end, body.reason
         )
     except BachsError as exc:
@@ -282,7 +276,7 @@ async def open_portal(ctx: _Admin, db: _Db):
     if not subscription.customer_id:
         raise HTTPException(status_code=404, detail="Subscribe to a plan first")
     try:
-        session = await _bachs.create_portal_session(subscription.customer_id)
+        session = await service.bachs.create_portal_session(subscription.customer_id)
     except BachsError as exc:
         raise _http_error(exc)
     return PortalResponse(url=session["url"])
@@ -294,7 +288,8 @@ async def open_portal(ctx: _Admin, db: _Db):
     summary="Bachs webhook",
     description=(
         "Called by Bachs, not by the frontend. Checks the signature "
-        "(`BACHS_WEBHOOK_SECRET`) and updates the subscription."
+        "(`BACHS_WEBHOOK_SECRET`), updates the subscription, and corrects its "
+        "seats if they no longer match the active trainees."
     ),
     responses={400: {"description": "Invalid signature or payload"}},
 )
@@ -323,9 +318,13 @@ async def bachs_webhook(request: Request, db: _Db):
         await db.rollback()
         return Response(status_code=status.HTTP_200_OK)  # already handled
 
+    tenant_id = None
     if event_type in _SUBSCRIPTION_EVENTS and isinstance(event.get("data"), dict):
-        await service.handle_subscription_event(
+        tenant_id = await service.handle_subscription_event(
             db, event["data"], service.parse_time(event.get("created_at"))
         )
     await db.commit()
+    if tenant_id is not None:
+        # Catches up on any seat change that could not be sent earlier
+        await service.sync_seats(db, tenant_id)
     return Response(status_code=status.HTTP_200_OK)

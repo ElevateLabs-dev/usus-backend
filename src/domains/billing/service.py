@@ -1,4 +1,12 @@
-"""Keeping an organization's subscription in step with Bachs."""
+"""
+Keeping an organization's subscription in step with Bachs.
+
+Seats follow the organization's active trainees: whenever trainees are added,
+removed, deactivated or change role, sync_seats() sets the subscription's
+seats to the new count. Bachs bills a new seat for the rest of the month
+straight away and gives a credit (used on the next invoices) for a removed
+one, so the bill always matches the team.
+"""
 
 import logging
 import uuid
@@ -10,12 +18,20 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dependencies import UserRole
-from src.domains.billing.models import LIVE_STATUSES, Subscription
+from src.domains.billing.client import BachsClient
+from src.domains.billing.models import LIVE_STATUSES, Subscription, SubscriptionStatus
 from src.domains.billing.plans import PLANS, plan_for_product
 from src.domains.usage.models import UsageRecord
 from src.domains.users.models import User
 
 logger = logging.getLogger("usus.billing")
+
+# Swapped out in tests
+bachs = BachsClient()
+
+# Seats are only changed while the subscription is in good standing, not
+# while a failed payment is being retried.
+_SYNCED_STATUSES = {SubscriptionStatus.ACTIVE.value, SubscriptionStatus.TRIALING.value}
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -46,12 +62,53 @@ async def get_or_create(db: AsyncSession, tenant_id: uuid.UUID) -> Subscription:
 
 
 async def trainee_count(db: AsyncSession, tenant_id: uuid.UUID) -> int:
+    """Active trainees, the ones paid for. Deactivated trainees are not."""
     result = await db.execute(
         select(func.count(User.id)).where(
-            User.tenant_id == tenant_id, User.role == UserRole.TRAINEE.value
+            User.tenant_id == tenant_id,
+            User.role == UserRole.TRAINEE.value,
+            User.is_active.is_(True),
         )
     )
     return result.scalar_one()
+
+
+async def wanted_seats(db: AsyncSession, tenant_id: uuid.UUID) -> int:
+    return max(1, await trainee_count(db, tenant_id))
+
+
+async def sync_seats(db: AsyncSession, tenant_id: uuid.UUID) -> None:
+    """
+    Set the subscription's seats to the active trainees (at least 1). Never
+    raises: if Bachs cannot be reached, the next change or webhook catches up.
+    """
+    found = await db.execute(
+        select(Subscription).where(Subscription.tenant_id == tenant_id)
+    )
+    subscription = found.scalar_one_or_none()
+    if (
+        subscription is None
+        or not subscription.subscription_id
+        or subscription.status not in _SYNCED_STATUSES
+        or not bachs.configured
+    ):
+        return
+    seats = await wanted_seats(db, tenant_id)
+    if seats == subscription.seats:
+        return
+    try:
+        updated = await bachs.update_subscription(
+            subscription.subscription_id,
+            {"seats": seats, "proration_behavior": "invoice_now"},
+        )
+    except Exception:
+        logger.exception(
+            "Could not change seats to %s for organization %s", seats, tenant_id
+        )
+        return
+    apply(subscription, updated)
+    subscription.synced_at = datetime.now(timezone.utc)
+    await db.commit()
 
 
 def _subscription_id(data: dict[str, Any]) -> str | None:
@@ -110,17 +167,18 @@ async def _find(db: AsyncSession, data: dict[str, Any]) -> Subscription | None:
 
 async def handle_subscription_event(
     db: AsyncSession, data: dict[str, Any], sent_at: datetime | None
-) -> None:
+) -> uuid.UUID | None:
+    """Save the subscription; returns its organization, if known."""
     subscription = await _find(db, data)
     if subscription is None:
         logger.warning(
             "Subscription event for an unknown organization: %s",
             _subscription_id(data),
         )
-        return
+        return None
     synced_at = _utc(subscription.synced_at)
     if sent_at and synced_at and _utc(sent_at) < synced_at:
-        return  # an older delivery arriving late
+        return subscription.tenant_id  # an older delivery arriving late
     incoming = _subscription_id(data)
     if (
         incoming
@@ -129,9 +187,10 @@ async def handle_subscription_event(
         and subscription.status in LIVE_STATUSES
         and data.get("status") not in LIVE_STATUSES
     ):
-        return  # about an old subscription the organization has replaced
+        return subscription.tenant_id  # about a replaced, old subscription
     apply(subscription, data)
     subscription.synced_at = sent_at or subscription.synced_at
+    return subscription.tenant_id
 
 
 @dataclass
