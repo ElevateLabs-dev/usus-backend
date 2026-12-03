@@ -80,6 +80,7 @@ def _http_error(exc: BachsError) -> HTTPException:
 
 
 async def _read(db: AsyncSession, subscription: Subscription) -> SubscriptionRead:
+    voice = await service.voice_allowance(db, subscription.tenant_id, subscription)
     return SubscriptionRead(
         plan=subscription.plan,
         status=subscription.status,
@@ -91,6 +92,8 @@ async def _read(db: AsyncSession, subscription: Subscription) -> SubscriptionRea
         current_period_end=subscription.current_period_end,
         cancel_at_period_end=subscription.cancel_at_period_end,
         canceled_at=subscription.canceled_at,
+        voice_minutes_included=voice.included_seconds // 60 if voice else None,
+        voice_minutes_used=round(voice.used_seconds / 60, 1) if voice else None,
     )
 
 

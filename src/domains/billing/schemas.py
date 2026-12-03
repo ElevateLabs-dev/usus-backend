@@ -33,6 +33,11 @@ class SubscriptionRead(BaseModel):
     )
     cancel_at_period_end: bool
     canceled_at: datetime | None
+    voice_minutes_included: int | None = Field(
+        description="Shared by the whole organization this month: plan minutes "
+        "per trainee x seats. Null without a subscription"
+    )
+    voice_minutes_used: float | None = Field(description="Used this month")
 
 
 class CheckoutRequest(BaseModel):

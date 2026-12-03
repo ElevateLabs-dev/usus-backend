@@ -40,6 +40,7 @@ def upgrade() -> None:
     sa.Column('seats', sa.Integer(), nullable=False),
     sa.Column('amount', sa.String(length=32), nullable=True),
     sa.Column('currency', sa.String(length=3), nullable=True),
+    sa.Column('current_period_start', sa.DateTime(timezone=True), nullable=True),
     sa.Column('current_period_end', sa.DateTime(timezone=True), nullable=True),
     sa.Column('cancel_at_period_end', sa.Boolean(), server_default=sa.text('false'), nullable=False),
     sa.Column('canceled_at', sa.DateTime(timezone=True), nullable=True),

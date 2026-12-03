@@ -12,6 +12,7 @@ from src.core.config import settings
 from src.domains.billing import router as billing_router
 from src.domains.billing import signature
 from src.domains.billing.client import BachsError
+from src.domains.simulations import router as simulations_router
 from tests.test_knowledge_base import _admin
 from tests.test_training_flow import (  # noqa: F401  (fixtures)
     _auth,
@@ -290,3 +291,72 @@ def test_signature_accepts_any_current_secret():
     assert signature.is_valid(body, "new", header, now=100)
     assert not signature.is_valid(body, "new", header, now=1000)
     assert not signature.is_valid(body + b" ", "new", header, now=100)
+
+
+async def test_voice_minutes_are_capped_per_organization(
+    client, session_factory, bachs, monkeypatch
+):
+    from src.domains.usage.models import UsageRecord
+    from tests.test_voice import FakeVapi, _start
+
+    vapi = FakeVapi()
+    monkeypatch.setattr(simulations_router, "_vapi", vapi)
+    tenant_id = await _make_org(session_factory)
+    await _admin(session_factory, tenant_id)
+    admin = await _auth(client, "admin@acme.com")
+    trainee = await _auth(client, "trainee@acme.com")
+
+    # No plan yet: no limit
+    first = await _start(client, trainee)
+    started = await client.post(f"/api/v1/simulations/{first}/voice", headers=trainee)
+    assert started.status_code == 200
+    assert vapi.assistants[-1]["maxDurationSeconds"] == settings.VAPI_MAX_CALL_SECONDS
+
+    # Standard with 2 seats: 60 shared minutes this month
+    await _webhook(
+        client,
+        event(
+            "evt_1",
+            "customer.subscription.created",
+            subscription(
+                seats=2,
+                quantity=2,
+                current_period_start="2026-01-01T00:00:00Z",
+                metadata={"tenant_id": str(tenant_id)},
+            ),
+        ),
+    )
+    async with session_factory() as db:
+        db.add(
+            UsageRecord(
+                tenant_id=tenant_id, kind="voice", purpose="voice_call", seconds=57 * 60
+            )
+        )
+        await db.commit()
+
+    plan = (await client.get("/api/v1/billing/subscription", headers=admin)).json()
+    assert (plan["voice_minutes_included"], plan["voice_minutes_used"]) == (60, 57.0)
+
+    second = await _start(client, trainee)
+    allowed = await client.post(f"/api/v1/simulations/{second}/voice", headers=trainee)
+    assert allowed.status_code == 200
+    assert vapi.assistants[-1]["maxDurationSeconds"] == 3 * 60  # what is left
+
+    async with session_factory() as db:
+        db.add(
+            UsageRecord(
+                tenant_id=tenant_id, kind="voice", purpose="voice_call", seconds=3 * 60
+            )
+        )
+        await db.commit()
+    third = await _start(client, trainee)
+    refused = await client.post(f"/api/v1/simulations/{third}/voice", headers=trainee)
+    assert refused.status_code == 403
+    assert "voice minutes" in refused.json()["detail"]
+    # Text role-play still works
+    text = await client.post(
+        f"/api/v1/simulations/{third}/message",
+        json={"content": "Hello"},
+        headers=trainee,
+    )
+    assert text.status_code == 200

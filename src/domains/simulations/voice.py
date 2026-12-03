@@ -58,7 +58,11 @@ class VoiceError(Exception):
 
 
 def assistant_config(
-    session: Session, scenario: Scenario, llm_url: str, token: str
+    session: Session,
+    scenario: Scenario,
+    llm_url: str,
+    token: str,
+    max_seconds: int | None = None,
 ) -> dict:
     """
     The Vapi assistant for a session. Vapi sends every turn to our own
@@ -79,7 +83,10 @@ def assistant_config(
         },
         "voice": voice_config(scenario.voice_id, scenario_mood(scenario)),
         "transcriber": {"provider": "deepgram", "model": "nova-3", "language": "en"},
-        "maxDurationSeconds": settings.VAPI_MAX_CALL_SECONDS,
+        "maxDurationSeconds": min(
+            settings.VAPI_MAX_CALL_SECONDS,
+            max_seconds or settings.VAPI_MAX_CALL_SECONDS,
+        ),
         "metadata": {
             "session_id": str(session.id),
             "tenant_id": str(session.tenant_id),
@@ -93,8 +100,12 @@ async def start_voice(
     scenario: Scenario,
     api_base_url: str,
     vapi: VapiClient,
+    max_seconds: int | None = None,
 ) -> str:
-    """Create (or reuse) the session's Vapi assistant and return its id."""
+    """
+    Create (or reuse) the session's Vapi assistant and return its id. The
+    call stops after max_seconds (what is left of the organization's minutes).
+    """
     if session.status != SessionStatus.IN_PROGRESS:
         raise VoiceError("The session is no longer active")
     if session.voice_assistant_id:
@@ -103,7 +114,7 @@ async def start_voice(
     session.voice_token = secrets.token_urlsafe(32)
     llm_url = f"{api_base_url.rstrip('/')}/api/v1/simulations/{session.id}/voice/llm"
     session.voice_assistant_id = await vapi.create_assistant(
-        assistant_config(session, scenario, llm_url, session.voice_token)
+        assistant_config(session, scenario, llm_url, session.voice_token, max_seconds)
     )
     await db.commit()
     return session.voice_assistant_id
