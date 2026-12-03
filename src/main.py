@@ -8,6 +8,7 @@ from src.admin import setup_admin
 from src.core.config import settings
 from src.domains.auth.router import router as auth_router
 from src.domains.auth.signup import router as signup_router
+from src.domains.billing.router import router as billing_router
 from src.domains.evaluations.router import router as evaluations_router
 from src.domains.knowledge.router import router as knowledge_router
 from src.domains.metrics.router import router as metrics_router
@@ -84,6 +85,10 @@ OPENAPI_TAGS = [
     },
     {"name": "Evaluations", "description": "Evaluation jobs."},
     {"name": "Notifications", "description": "In-app notifications (the bell)."},
+    {
+        "name": "Billing",
+        "description": "Plans, your subscription and the billing portal (Bachs).",
+    },
 ]
 
 
@@ -126,6 +131,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_router)
     app.include_router(progress_router)
     app.include_router(notifications_router)
+    app.include_router(billing_router)
 
     # Mount the admin panel at /admin
     setup_admin(app)

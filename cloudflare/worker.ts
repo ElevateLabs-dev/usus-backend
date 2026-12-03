@@ -33,6 +33,10 @@ const SETTINGS = [
   "R2_SECRET_ACCESS_KEY",
   "R2_BUCKET",
   "R2_PUBLIC_URL",
+  "BACHS_API_KEY",
+  "BACHS_WEBHOOK_SECRET",
+  "BACHS_STANDARD_PRODUCT_ID",
+  "BACHS_PLUS_PRODUCT_ID",
 ] as const;
 
 type Setting = (typeof SETTINGS)[number];

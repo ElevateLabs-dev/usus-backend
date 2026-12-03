@@ -23,6 +23,7 @@ import src.domains.auth.models
 import src.domains.metrics.models
 import src.domains.teams.models
 import src.domains.knowledge.models
+import src.domains.billing.models
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
