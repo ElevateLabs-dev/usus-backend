@@ -9,10 +9,11 @@ import time
 import pytest
 
 from src.core.config import settings
-from src.domains.billing import router as billing_router
+from src.domains.billing import service as billing_service
 from src.domains.billing import signature
 from src.domains.billing.client import BachsError
 from src.domains.simulations import router as simulations_router
+from src.domains.users import router as users_router
 from tests.test_knowledge_base import _admin
 from tests.test_training_flow import (  # noqa: F401  (fixtures)
     _auth,
@@ -30,6 +31,7 @@ class FakeBachs:
 
     def __init__(self):
         self.calls = []
+        self.down = False
 
     async def create_customer(self, email, name, metadata):
         self.calls.append(("customer", email, name, metadata))
@@ -44,10 +46,13 @@ class FakeBachs:
         }
 
     async def update_subscription(self, subscription_id, changes):
+        if self.down:
+            raise BachsError(503, "Bachs is down")
         self.calls.append(("update", subscription_id, changes))
         if "seats" in changes:
-            return subscription(seats=changes["seats"], amount="60.00")
-        return subscription(product_id=changes["product_id"], amount="60.00")
+            seats = changes["seats"]
+            return subscription(seats=seats, quantity=seats, amount=f"{12 * seats}.00")
+        return subscription(product_id=changes["product_id"], amount="20.00")
 
     async def cancel_subscription(self, subscription_id, at_period_end, reason):
         self.calls.append(("cancel", subscription_id, at_period_end, reason))
@@ -64,9 +69,9 @@ def subscription(**changes):
         "product_id": "prod_standard",
         "status": "active",
         "currency": "USD",
-        "amount": "36.00",
-        "quantity": 3,
-        "seats": 3,
+        "amount": "12.00",
+        "quantity": 1,
+        "seats": 1,
         "current_period_start": "2026-12-01T00:00:00Z",
         "current_period_end": "2027-01-01T00:00:00Z",
         "cancel_at_period_end": False,
@@ -101,7 +106,7 @@ def event(event_id, event_type, data, created_at="2026-12-01T00:00:05Z"):
 @pytest.fixture
 def bachs(monkeypatch):
     fake = FakeBachs()
-    monkeypatch.setattr(billing_router, "_bachs", fake)
+    monkeypatch.setattr(billing_service, "bachs", fake)
     monkeypatch.setattr(settings, "BACHS_STANDARD_PRODUCT_ID", "prod_standard")
     monkeypatch.setattr(settings, "BACHS_PLUS_PRODUCT_ID", "prod_plus")
     monkeypatch.setattr(settings, "BACHS_WEBHOOK_SECRET", SECRET)
@@ -148,7 +153,7 @@ async def test_subscribe_through_checkout_and_webhook(client, session_factory, b
     assert checkout.json()["checkout_url"].startswith("https://sandbox-checkout")
     [customer, (_, sent)] = bachs.calls
     assert customer[1:3] == ("admin@acme.com", "Acme")
-    assert sent["seats"] == 1  # one trainee
+    assert sent["seats"] == 1  # one active trainee
     assert sent["product_id"] == "prod_standard"
     assert sent["metadata"] == {"tenant_id": str(tenant_id), "plan": "standard"}
     assert sent["success_url"].endswith("/settings/billing?checkout=success")
@@ -165,8 +170,8 @@ async def test_subscribe_through_checkout_and_webhook(client, session_factory, b
 
     now = (await client.get("/api/v1/billing/subscription", headers=admin)).json()
     assert now["plan"] == "standard"
-    assert (now["status"], now["active"], now["seats"]) == ("active", True, 3)
-    assert now["amount"] == "36.00"
+    assert (now["status"], now["active"], now["seats"]) == ("active", True, 1)
+    assert now["amount"] == "12.00"
 
     again = await client.post(
         "/api/v1/billing/checkout", json={"plan": "plus"}, headers=admin
@@ -181,7 +186,7 @@ async def test_change_cancel_and_portal(client, session_factory, bachs):
 
     assert (
         await client.patch(
-            "/api/v1/billing/subscription", json={"seats": 5}, headers=admin
+            "/api/v1/billing/subscription", json={"plan": "plus"}, headers=admin
         )
     ).status_code == 404
     await _webhook(
@@ -193,22 +198,11 @@ async def test_change_cancel_and_portal(client, session_factory, bachs):
         ),
     )
 
+    # Seats are not set by hand: they follow the trainees
     seats = await client.patch(
         "/api/v1/billing/subscription", json={"seats": 5}, headers=admin
     )
-    assert seats.status_code == 200, seats.text
-    assert seats.json()["seats"] == 5
-    assert bachs.calls[-1] == (
-        "update",
-        "sub_1",
-        {"seats": 5, "proration_behavior": "invoice_now"},
-    )
-    both = await client.patch(
-        "/api/v1/billing/subscription",
-        json={"seats": 5, "plan": "plus"},
-        headers=admin,
-    )
-    assert both.status_code == 422
+    assert seats.status_code == 422
 
     plus = await client.patch(
         "/api/v1/billing/subscription", json={"plan": "plus"}, headers=admin
@@ -312,15 +306,13 @@ async def test_voice_minutes_are_capped_per_organization(
     assert started.status_code == 200
     assert vapi.assistants[-1]["maxDurationSeconds"] == settings.VAPI_MAX_CALL_SECONDS
 
-    # Standard with 2 seats: 60 shared minutes this month
+    # Standard with 1 seat (one trainee): 30 shared minutes this month
     await _webhook(
         client,
         event(
             "evt_1",
             "customer.subscription.created",
             subscription(
-                seats=2,
-                quantity=2,
                 current_period_start="2026-01-01T00:00:00Z",
                 metadata={"tenant_id": str(tenant_id)},
             ),
@@ -329,13 +321,13 @@ async def test_voice_minutes_are_capped_per_organization(
     async with session_factory() as db:
         db.add(
             UsageRecord(
-                tenant_id=tenant_id, kind="voice", purpose="voice_call", seconds=57 * 60
+                tenant_id=tenant_id, kind="voice", purpose="voice_call", seconds=27 * 60
             )
         )
         await db.commit()
 
     plan = (await client.get("/api/v1/billing/subscription", headers=admin)).json()
-    assert (plan["voice_minutes_included"], plan["voice_minutes_used"]) == (60, 57.0)
+    assert (plan["voice_minutes_included"], plan["voice_minutes_used"]) == (30, 27.0)
 
     second = await _start(client, trainee)
     allowed = await client.post(f"/api/v1/simulations/{second}/voice", headers=trainee)
@@ -360,3 +352,100 @@ async def test_voice_minutes_are_capped_per_organization(
         headers=trainee,
     )
     assert text.status_code == 200
+
+
+async def test_seats_follow_the_active_trainees(
+    client, session_factory, bachs, monkeypatch
+):
+    monkeypatch.setattr(users_router, "_session_factory", session_factory)
+    tenant_id = await _make_org(session_factory)  # one trainee
+    await _admin(session_factory, tenant_id)
+    admin = await _auth(client, "admin@acme.com")
+
+    def seat_changes():
+        return [c[2]["seats"] for c in bachs.calls if c[0] == "update"]
+
+    # Not subscribed: adding trainees changes nothing at Bachs
+    await client.post(
+        "/api/v1/users/trainees", json={"email": "early@acme.com"}, headers=admin
+    )
+    assert seat_changes() == []
+
+    await _webhook(
+        client,
+        event(
+            "evt_1",
+            "customer.subscription.created",
+            subscription(seats=2, quantity=2, metadata={"tenant_id": str(tenant_id)}),
+        ),
+    )
+    assert seat_changes() == []  # 2 trainees, 2 seats
+
+    one = await client.post(
+        "/api/v1/users/trainees", json={"email": "new@acme.com"}, headers=admin
+    )
+    assert one.status_code == 201, one.text
+    assert bachs.calls[-1] == (
+        "update",
+        "sub_1",
+        {"seats": 3, "proration_behavior": "invoice_now"},
+    )
+    bulk = await client.post(
+        "/api/v1/users/trainees/bulk",
+        json={"trainees": [{"email": "a@acme.com"}, {"email": "b@acme.com"}]},
+        headers=admin,
+    )
+    assert bulk.status_code == 201, bulk.text
+    assert seat_changes() == [3, 5]  # one change for the whole batch
+
+    # Deactivating a trainee, or making them a manager, frees a seat
+    await client.patch(
+        f"/api/v1/users/{one.json()['id']}", json={"is_active": False}, headers=admin
+    )
+    await client.patch(
+        f"/api/v1/users/{bulk.json()['created'][0]['id']}",
+        json={"role": "manager"},
+        headers=admin,
+    )
+    # Editing a name does not touch billing
+    await client.patch(
+        f"/api/v1/users/{bulk.json()['created'][1]['id']}",
+        json={"full_name": "Bea"},
+        headers=admin,
+    )
+    assert seat_changes() == [3, 5, 4, 3]
+    now = (await client.get("/api/v1/billing/subscription", headers=admin)).json()
+    assert (now["seats"], now["trainees"], now["amount"]) == (3, 3, "36.00")
+
+    # Bachs down: the trainee is still added, and the next webhook catches up
+    bachs.down = True
+    late = await client.post(
+        "/api/v1/users/trainees", json={"email": "late@acme.com"}, headers=admin
+    )
+    assert late.status_code == 201
+    bachs.down = False
+    await _webhook(
+        client,
+        event(
+            "evt_2",
+            "customer.subscription.updated",
+            subscription(seats=3, quantity=3, amount="36.00"),
+            created_at="2099-01-01T00:00:00Z",
+        ),
+    )
+    assert seat_changes()[-1] == 4
+
+    # While a payment is failing, seats are left alone
+    await _webhook(
+        client,
+        event(
+            "evt_3",
+            "customer.subscription.updated",
+            subscription(seats=4, quantity=4, status="past_due"),
+            created_at="2099-01-02T00:00:00Z",
+        ),
+    )
+    await client.post(
+        "/api/v1/users/trainees", json={"email": "more@acme.com"}, headers=admin
+    )
+    assert seat_changes()[-1] == 4

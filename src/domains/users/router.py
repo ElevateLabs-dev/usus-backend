@@ -32,6 +32,7 @@ from src.core.dependencies import (
     get_auth_context_allow_password_change,
     require_roles,
 )
+from src.domains.billing import service as billing
 from src.domains.teams import service as teams_service
 from src.domains.users import service
 from src.domains.users.crud import user as user_repo
@@ -362,6 +363,7 @@ async def invite_user(
 
     await teams_service.add_members(db, tenant_id, team_ids, [created[0].id])
     _schedule_invites(background_tasks, [created[0].id])
+    await billing.sync_seats(db, tenant_id)
     return created[0]
 
 
@@ -397,6 +399,7 @@ async def add_trainee(
 
     await teams_service.add_members(db, tenant_id, team_ids, [created[0].id])
     _schedule_invites(background_tasks, [created[0].id])
+    await billing.sync_seats(db, tenant_id)
     return created[0]
 
 
@@ -424,6 +427,7 @@ async def add_trainees_bulk(
     created, skipped = await service.add_trainees(db, tenant_id, body.trainees)
     await teams_service.add_members(db, tenant_id, team_ids, [u.id for u in created])
     _schedule_invites(background_tasks, [u.id for u in created])
+    await billing.sync_seats(db, tenant_id)
     return BulkTraineeResult(created=created, skipped=skipped)
 
 
@@ -505,6 +509,7 @@ async def import_trainees(
     created, skipped = await service.add_trainees(db, tenant_id, entries)
     await teams_service.add_members(db, tenant_id, team_ids, [u.id for u in created])
     _schedule_invites(background_tasks, [u.id for u in created])
+    await billing.sync_seats(db, tenant_id)
     return BulkTraineeResult(created=created, skipped=invalid + skipped)
 
 
@@ -615,4 +620,6 @@ async def update_user(
     db.add(user)
     await db.commit()
     await db.refresh(user)
+    if new_role is not None or "is_active" in changes:
+        await billing.sync_seats(db, user.tenant_id)
     return user
