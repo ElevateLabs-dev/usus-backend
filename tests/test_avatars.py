@@ -87,3 +87,24 @@ async def test_upload_needs_storage(client, session_factory, storage):
     trainee = await _auth(client, "trainee@acme.com")
     storage.configured = False
     assert (await _upload(client, trainee, JPEG)).status_code == 503
+
+
+async def test_profile_carries_the_company_branding(client, session_factory, storage):
+    from src.domains.tenants.models import Tenant
+
+    tenant_id = await _make_org(session_factory)
+    trainee = await _auth(client, "trainee@acme.com")
+
+    me = (await client.get("/api/v1/users/me", headers=trainee)).json()
+    assert (me["organization_name"], me["organization_logo_url"]) == ("Acme", None)
+
+    async with session_factory() as db:
+        tenant = await db.get(Tenant, tenant_id)
+        tenant.logo_key = "logos/acme.png"
+        await db.commit()
+
+    me = (await client.get("/api/v1/users/me", headers=trainee)).json()
+    assert me["organization_logo_url"] == "https://files.example.com/logos/acme.png"
+    assert "organization_logo_key" not in me
+    # Their own picture is still there
+    assert "avatar_url" in me

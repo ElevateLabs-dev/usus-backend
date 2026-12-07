@@ -116,6 +116,21 @@ class OrgUserRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class MeRead(OrgUserRead):
+    """Your own profile, with your organization's name and logo for branding."""
+
+    organization_name: str | None = Field(
+        default=None, description="Null for platform admins"
+    )
+    organization_logo_key: str | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def organization_logo_url(self) -> str | None:
+        """Your company's logo, or null to show the Usus logo."""
+        return public_url(self.organization_logo_key)
+
+
 class SkippedTrainee(BaseModel):
     email: str
     reason: str = Field(

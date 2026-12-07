@@ -34,6 +34,7 @@ from src.core.dependencies import (
 )
 from src.domains.billing import service as billing
 from src.domains.teams import service as teams_service
+from src.domains.tenants.models import Tenant
 from src.domains.users import service
 from src.domains.users.crud import user as user_repo
 from src.domains.users.schemas import (
@@ -42,6 +43,7 @@ from src.domains.users.schemas import (
     BulkTraineeResult,
     ErrorResponse,
     InviteResendResponse,
+    MeRead,
     OrgUserRead,
     OrgUserUpdate,
     ProfileUpdate,
@@ -138,10 +140,12 @@ async def _managed_user(db: AsyncSession, ctx: AuthContext, user_id: UUID):
 
 @router.get(
     "/me",
-    response_model=OrgUserRead,
+    response_model=MeRead,
     summary="Get your profile",
     description=(
-        "Returns the signed-in user's basic profile.\n\n"
+        "Returns the signed-in user's basic profile, with their organization's "
+        "name and logo (`organization_logo_url`, null for the Usus logo) so "
+        "every role can show the company's branding.\n\n"
         "Works even while `must_change_password` is true, so the frontend can "
         "show the user who they are on the change-password screen."
     ),
@@ -156,7 +160,13 @@ async def get_me(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
         )
-    return user
+    tenant = await db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    return MeRead(
+        **OrgUserRead.model_validate(user).model_dump(),
+        avatar_key=user.avatar_key,
+        organization_name=tenant.name if tenant else None,
+        organization_logo_key=tenant.logo_key if tenant else None,
+    )
 
 
 # Profile pictures: what we accept, by the file's first bytes.
