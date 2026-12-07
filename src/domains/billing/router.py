@@ -104,7 +104,8 @@ async def _live(db: AsyncSession, tenant_id: UUID) -> Subscription:
 
 
 def _billing_page(result: str) -> str:
-    return f"{settings.FRONTEND_URL.rstrip('/')}/settings/billing?checkout={result}"
+    page = f"{settings.FRONTEND_URL.rstrip('/')}/company-admin/subscription"
+    return f"{page}?checkout={result}"
 
 
 @router.get(
@@ -154,7 +155,7 @@ async def get_subscription(ctx: _Staff, db: _Db):
         "**Company admin only.** Starts a checkout for `plan`, with one seat "
         "per active trainee (at least 1), and returns "
         "`checkout_url`: send the admin there to pay. Afterwards Bachs returns "
-        "them to `FRONTEND_URL/settings/billing?checkout=success` (or "
+        "them to `FRONTEND_URL/company-admin/subscription?checkout=success` (or "
         "`=cancelled`). The subscription shows up in `GET /billing/subscription` "
         "a few seconds later, when Bachs confirms the payment; poll it on that "
         "page. Seats then follow the trainees automatically. Use "

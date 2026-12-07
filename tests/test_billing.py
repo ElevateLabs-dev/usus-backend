@@ -156,7 +156,7 @@ async def test_subscribe_through_checkout_and_webhook(client, session_factory, b
     assert sent["seats"] == 1  # one active trainee
     assert sent["product_id"] == "prod_standard"
     assert sent["metadata"] == {"tenant_id": str(tenant_id), "plan": "standard"}
-    assert sent["success_url"].endswith("/settings/billing?checkout=success")
+    assert sent["success_url"].endswith("/company-admin/subscription?checkout=success")
 
     created = subscription(metadata={"tenant_id": str(tenant_id), "plan": "standard"})
     response = await _webhook(
