@@ -163,7 +163,9 @@ async def get_organization_detail(
         .scalars()
         .all()
     )
+    # logo_key is left out of model_dump(), so it is passed on by hand
     return OrganizationDetail(
         **summary[0].model_dump(),
+        logo_key=summary[0].logo_key,
         staff=[OrgUserRead.model_validate(user) for user in staff],
     )
