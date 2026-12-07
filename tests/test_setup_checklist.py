@@ -1,6 +1,7 @@
 # ruff: noqa: F811  (pytest fixtures shared with other tests)
 """Company setup checklist and company profile/logo."""
 
+from src.core.config import settings
 from src.domains.tenants import router as tenants_router
 from tests.test_knowledge_base import _admin, _upload, kb, make_docx  # noqa: F401
 from tests.test_training_flow import (  # noqa: F401  (fixtures)
@@ -36,6 +37,7 @@ async def test_checklist_follows_the_organizations_data(
 ):
     storage = FakeStorage()
     monkeypatch.setattr(tenants_router, "_storage", storage)
+    monkeypatch.setattr(settings, "R2_PUBLIC_URL", "https://files.example.com")
     tenant_id = await _make_org(session_factory)
     await _admin(session_factory, tenant_id)
     admin = await _auth(client, "admin@acme.com")
@@ -84,6 +86,10 @@ async def test_checklist_follows_the_organizations_data(
     assert logo.json()["company_type"] == "Retail"
     [key] = storage.files
     assert key.startswith(f"logos/{tenant_id}/")
+    # The logo is returned, and shows in the organization from then on
+    assert logo.json()["logo_url"] == f"https://files.example.com/{key}"
+    me = (await client.get("/api/v1/organizations/me", headers=manager)).json()
+    assert me["logo_url"] == f"https://files.example.com/{key}"
 
     checklist = (await client.get("/api/v1/onboarding/checklist", headers=admin)).json()
     assert all(_done(checklist).values())
